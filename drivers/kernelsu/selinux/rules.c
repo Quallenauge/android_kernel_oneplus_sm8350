@@ -15,6 +15,7 @@
 #endif
 #include <linux/sched/mm.h>
 #include <linux/stop_machine.h>
+#include <linux/mutex.h>
 
 #include "uapi/selinux.h"
 #include "klog.h" // IWYU pragma: keep
@@ -322,6 +323,17 @@ static int apply_kernelsu_rules_fn(void *ptr)
     return 0;
 }
 
+#ifndef SELINUX_POLICY_INSTEAD_SELINUX_SS
+/*
+ * Below 5.10 the live policydb is changed in place. The change runs under
+ * the policy write lock, but ksu_policydb_fixup_len() must run outside it
+ * because it may sleep, and it walks the whole policydb. Serialize all
+ * in-place changes together with their fixup, so that one caller never
+ * walks the policydb while another one is replacing its type arrays.
+ */
+static DEFINE_MUTEX(ksu_sepol_legacy_mutex);
+#endif
+
 void apply_kernelsu_rules()
 {
 	struct policydb *db;
@@ -355,6 +367,7 @@ out_unlock:
 	rwlock_t *lock = ksu_get_policy_rwlock();
 	unsigned int noreclaim;
 
+	mutex_lock(&ksu_sepol_legacy_mutex);
 	if (!lock)
 		goto do_stop_machine;
 
@@ -391,6 +404,7 @@ do_stop_machine:
 	ksu_policydb_fixup_len(db, "apply_kernelsu_rules");
 
 out_reset_avc:
+	mutex_unlock(&ksu_sepol_legacy_mutex);
 	smp_mb();
 	reset_avc_cache();
 #ifdef CONFIG_KSU_SUSFS
@@ -879,6 +893,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	rwlock_t *lock = ksu_get_policy_rwlock();
 	unsigned int noreclaim;
 
+	mutex_lock(&ksu_sepol_legacy_mutex);
 	if (!lock)
 		goto do_stop_machine;
 
@@ -906,6 +921,7 @@ do_stop_machine:
 	ksu_policydb_fixup_len(get_policydb(), "handle_sepolicy");
 
 out_done:
+	mutex_unlock(&ksu_sepol_legacy_mutex);
 	smp_mb();
 	/*
 	 * Always flush. The legacy path applies rules in place with no
