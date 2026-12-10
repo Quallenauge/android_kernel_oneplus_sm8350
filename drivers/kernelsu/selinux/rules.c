@@ -13,6 +13,7 @@
 #else
 #include <linux/sched.h>
 #endif
+#include <linux/sched/mm.h>
 #include <linux/stop_machine.h>
 
 #include "uapi/selinux.h"
@@ -352,6 +353,7 @@ out_unlock:
 
 	db = get_policydb();
 	rwlock_t *lock = ksu_get_policy_rwlock();
+	unsigned int noreclaim;
 
 	if (!lock)
 		goto do_stop_machine;
@@ -362,12 +364,20 @@ out_unlock:
 	 * preemption or sleep while the write side is held deadlocks every CPU
 	 * that reaches security_compute_av() (6-way soft lockup + RCU stall).
 	 * Nothing below may sleep - allocations must be GFP_ATOMIC.
+	 *
+	 * Readers also run in softirq context (e.g. netfilter labeling), so
+	 * take the lock with softirqs off, as security_load_policy() takes it
+	 * with irqs off. The SELinux core helpers called under the lock
+	 * (hashtab_insert(), avtab_insert()) still allocate with GFP_KERNEL:
+	 * PF_MEMALLOC keeps them out of direct reclaim.
 	 */
-	write_lock(lock);
+	noreclaim = memalloc_noreclaim_save();
+	write_lock_bh(lock);
 
 	apply_kernelsu_rules_fn((void *)db);
 
-	write_unlock(lock);
+	write_unlock_bh(lock);
+	memalloc_noreclaim_restore(noreclaim);
 	/*
 	 * ksu_policydb_fixup_len() takes a GFP_KERNEL kvmalloc(), so it must run
 	 * with the write lock released: sleeping while the write side is held is
@@ -867,6 +877,8 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	ctx.ctx_data_len = (u64)data_len;
 
 	rwlock_t *lock = ksu_get_policy_rwlock();
+	unsigned int noreclaim;
+
 	if (!lock)
 		goto do_stop_machine;
 
@@ -876,12 +888,15 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	 * single preemption or sleep while the write side is held deadlocks
 	 * every CPU that reaches security_compute_av() (6-way soft lockup +
 	 * RCU stall). Nothing below may sleep - allocations are GFP_ATOMIC.
+	 * See apply_kernelsu_rules() for softirqs and PF_MEMALLOC.
 	 */
-	write_lock(lock);
+	noreclaim = memalloc_noreclaim_save();
+	write_lock_bh(lock);
 
 	ret = handle_sepolicy_fn((void *)&ctx);
 
-	write_unlock(lock);
+	write_unlock_bh(lock);
+	memalloc_noreclaim_restore(noreclaim);
 	/* See apply_kernelsu_rules(): fixup_len may sleep, keep it unlocked. */
 	ksu_policydb_fixup_len(get_policydb(), "handle_sepolicy");
 	goto out_done;
